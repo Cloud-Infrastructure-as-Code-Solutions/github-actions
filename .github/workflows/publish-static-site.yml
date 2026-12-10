@@ -1,0 +1,152 @@
+name: Publish static site to S3 and CloudFront
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Artifact from this workflow run containing index.html and deployment.json
+        required: true
+        type: string
+      bucket-name:
+        type: string
+        default: ''
+      distribution-id:
+        type: string
+        default: ''
+      aws-role-arn:
+        type: string
+        default: ''
+      aws-account-id:
+        description: Account allowed to receive the deployment
+        type: string
+        default: ''
+      aws-region:
+        type: string
+        default: us-east-1
+      site-url:
+        description: HTTPS website origin used for the post-deploy check
+        required: true
+        type: string
+      validate-only:
+        description: Validate the artifact without requesting AWS credentials or writing to AWS
+        type: boolean
+        default: false
+      runner:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: static-site-${{ github.repository }}-${{ inputs.bucket-name }}-${{ inputs.validate-only && github.ref || 'publish' }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download prepared site
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: prepared-site
+
+      - name: Validate artifact
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path('prepared-site')
+          assert (root / 'index.html').stat().st_size > 0, 'index.html is empty'
+          assert not any(p.is_symlink() for p in root.rglob('*')), 'Symlinks are not publishable'
+          metadata = json.loads((root / 'deployment.json').read_text())
+          assert metadata['commit'] == os.environ['EXPECTED_COMMIT'], 'Artifact is from a different commit'
+          assert metadata['index_sha256'] == hashlib.sha256((root / 'index.html').read_bytes()).hexdigest(), 'index.html checksum mismatch'
+          print('Artifact and commit verified')
+          PY
+
+      - name: Validate deployment configuration
+        if: ${{ !inputs.validate-only }}
+        env:
+          BUCKET: ${{ inputs.bucket-name }}
+          DISTRIBUTION: ${{ inputs.distribution-id }}
+          ROLE: ${{ inputs.aws-role-arn }}
+          ACCOUNT: ${{ inputs.aws-account-id }}
+          SITE_URL: ${{ inputs.site-url }}
+        run: |
+          set -euo pipefail
+          [[ "$BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || { echo '::error::Set bucket-name'; exit 1; }
+          [[ "$DISTRIBUTION" =~ ^E[A-Z0-9]+$ ]] || { echo '::error::Set distribution-id'; exit 1; }
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo '::error::Set aws-account-id'; exit 1; }
+          [[ "$ROLE" == "arn:aws:iam::$ACCOUNT:role/"* ]] || { echo '::error::Role must belong to the target account'; exit 1; }
+          [[ "$SITE_URL" =~ ^https://[a-zA-Z0-9.-]+$ ]] || { echo '::error::site-url must be an HTTPS origin without a trailing slash'; exit 1; }
+          aws --version
+          curl --version
+
+      - name: Authenticate to AWS
+        if: ${{ !inputs.validate-only }}
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+          allowed-account-ids: ${{ inputs.aws-account-id }}
+
+      - name: Publish assets then HTML
+        if: ${{ !inputs.validate-only }}
+        env:
+          BUCKET: ${{ inputs.bucket-name }}
+          ACCOUNT: ${{ inputs.aws-account-id }}
+        run: |
+          set -euo pipefail
+          aws s3api head-bucket --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT"
+          # Keep older assets for pages already open in a client's browser.
+          # Never publish documentation, screenshots of mockups, or repo metadata.
+          # The caller's artifact defines the entire publishable surface.
+          aws s3 sync prepared-site "s3://$BUCKET" \
+            --exclude index.html --exclude deployment.json \
+            --cache-control 'no-cache, must-revalidate' --only-show-errors
+          aws s3 cp prepared-site/index.html "s3://$BUCKET/index.html" \
+            --content-type 'text/html; charset=utf-8' \
+            --cache-control 'no-cache, must-revalidate' --only-show-errors
+          aws s3 cp prepared-site/deployment.json "s3://$BUCKET/deployment.json" \
+            --content-type application/json --cache-control 'no-cache, must-revalidate' --only-show-errors
+
+      - name: Refresh CloudFront
+        if: ${{ !inputs.validate-only }}
+        env:
+          DISTRIBUTION: ${{ inputs.distribution-id }}
+        run: |
+          set -euo pipefail
+          INVALIDATION=$(aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION" --paths '/*' \
+            --query 'Invalidation.Id' --output text)
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$DISTRIBUTION" --id "$INVALIDATION"
+
+      - name: Verify live deployment
+        if: ${{ !inputs.validate-only }}
+        env:
+          SITE_URL: ${{ inputs.site-url }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 \
+            --retry-all-errors "$SITE_URL/deployment.json" -o live-deployment.json
+          cmp prepared-site/deployment.json live-deployment.json
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 \
+            --retry-all-errors "$SITE_URL/" -o live-index.html
+          cmp prepared-site/index.html live-index.html
+          printf 'Published and verified: %s\nCommit: %s\n' "$SITE_URL" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report validation only
+        if: inputs.validate-only
+        run: echo 'Artifact validated. No AWS credentials requested and no AWS writes performed.' >> "$GITHUB_STEP_SUMMARY"

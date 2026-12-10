@@ -1,4 +1,57 @@
-# Reusable container workflows
+# Reusable deployment workflows
+
+## Publish a static site
+
+`.github/workflows/publish-static-site.yml` downloads an artifact from the calling
+workflow run, verifies its commit and HTML checksum, authenticates using AWS OIDC,
+uploads assets before `index.html`, invalidates CloudFront, waits for completion,
+and compares the live HTML and deployment metadata with the artifact. It runs no
+Terraform and creates no infrastructure.
+
+The artifact root must contain `index.html` and `deployment.json` with `commit`
+(the caller's full `github.sha`) and `index_sha256` (SHA-256 of the HTML bytes).
+Only package files intended for publication. All artifact files are uploaded;
+there is no repository checkout or arbitrary build command in the privileged job.
+
+```yaml
+  publish:
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+    uses: Cloud-Infrastructure-as-Code-Solutions/github-actions/.github/workflows/publish-static-site.yml@<reviewed-commit-sha>
+    with:
+      artifact-name: preview-site
+      bucket-name: ${{ vars.AWS_SITE_BUCKET }}
+      distribution-id: ${{ vars.AWS_DISTRIBUTION_ID }}
+      aws-role-arn: ${{ vars.AWS_PREVIEW_PUBLISH_ROLE_ARN }}
+      aws-account-id: '123456789012'
+      site-url: https://client-preview.example.com
+```
+
+The caller owns the build, artifact upload and triggers. `validate-only: true`
+checks the artifact without AWS authentication, uploads or invalidation; AWS inputs
+can be empty for this mode. Use it on pull requests and manual dry runs.
+`aws-region` defaults to `us-east-1`; `runner` defaults to `ubuntu-latest` and needs
+AWS CLI v2, Python 3, bash, curl, and cmp. No static AWS keys are required.
+
+The AWS role must trust only the intended calling repository and production ref
+(or an explicitly configured GitHub environment). It needs `s3:ListBucket` on the
+one bucket, `s3:GetObject` and `s3:PutObject` on its objects, and
+`cloudfront:CreateInvalidation` / `cloudfront:GetInvalidation` on the one
+distribution. These permissions are provisioned separately, not by the workflow.
+
+Uploads use `no-cache, must-revalidate`. Configure the distribution with minimum
+cache TTL zero to honor it. Existing assets aren't deleted because clients may
+still have older pages open. Uploads aren't atomic: version assets in the caller's
+build if a future app needs atomic releases. The live check deliberately fails
+for redirects, authentication pages, or a distribution serving different HTML.
+
+Publishes to the same bucket are serialized within a calling repository, with
+running publishes allowed to finish. GitHub may supersede pending runs with a
+newer one. Different repositories must not share a bucket without a separate lock.
+
+## Container workflows
 
 Shared GitHub Actions workflows extracted from AgenticCloudSolutions. Callers
 keep their triggers, service/variant matrices, lint and dependency checks, and
