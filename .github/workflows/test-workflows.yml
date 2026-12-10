@@ -1,0 +1,20 @@
+name: Test reusable workflows
+
+on:
+  pull_request:
+    paths: ['.github/workflows/**', 'tests/**']
+  push:
+    branches: [main, 'codex/**']
+    paths: ['.github/workflows/**', 'tests/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: python3 -m pip install PyYAML==6.0.3
+      - run: python3 -m unittest discover -s tests -v
